@@ -70,7 +70,10 @@ Chrome or Chromium must be installed. Playwright's Chromium (`npx playwright ins
 | `BROWSE_ANYTHING_OUTPUT_DIR` | `<tmp>/browse-anything` | Screenshots, downloads, and large output |
 | `BROWSE_ANYTHING_CONSOLE` | `auto` | `auto`, `stealth` or `full` (see above) |
 | `BROWSE_ANYTHING_VIEWPORT` | `1280x720` | Viewport of new tabs |
-| `BROWSE_ANYTHING_TAB_IDLE_MINUTES` | `60` | Close tabs no tool has used for this long; `0` keeps them |
+| `BROWSE_ANYTHING_TAB_IDLE_MINUTES` | `30` | Close tabs unused for this long (enforced in the background too); `0` keeps them |
+| `BROWSE_ANYTHING_TAB_FREEZE_MINUTES` | `2` | Freeze unwatched idle tabs (0% CPU, instant resume); `0` disables |
+| `BROWSE_ANYTHING_BROWSER_IDLE_MINUTES` | `5` | Stop Chrome cleanly after this long with no open tabs (cookies kept on disk); `0` keeps it running |
+| `BROWSE_ANYTHING_LIVE_SOCKET` | unset | Unix socket for the live view (set by the DSH plugin; see below) |
 
 Files for `browser_file_upload` and `browser_drop` are copied into Chrome's profile first. Chrome cannot read them where they are when they are in `/tmp`, because the Linux sandbox gives Chrome its own empty `/tmp`.
 
@@ -85,6 +88,19 @@ dsh plugin --profile <profile> add /path/to/browse-anything
 ```
 
 A local path is linked, not copied, so edits to the checkout take effect when the server restarts. Changes to `index.js` need a DSH restart.
+
+### Watching and helping in the Web GUI
+
+In the Web GUI, the **Agent browser** panel in the right sidebar shows the current tab of the session on screen, live, and lets you use it: click, scroll, type, paste, go back and forward, reload, switch tabs, answer `alert`/`confirm`/`prompt` dialogs, or open an address yourself. It opens on its own when a session starts browsing (once per session and page load; close it and it stays closed), and from the sidebar's start page.
+
+This is how you hand over the steps an agent should not do: signing in, a one-time code, a CAPTCHA. The server tells the model that you can see and use the browser, so instead of asking for a password it asks you, with `ask_user_question`, to do that step in the panel, and carries on when you answer. What you type goes straight to the page, not through the conversation.
+
+- **What you see** is Chrome's screencast of the tab (JPEG, at most 12 frames a second, only when the page repaints). Pages cannot observe it, so watching makes the browser no easier to detect. Your input arrives as trusted input events, like the agent's.
+- **Who can see it**: the Python server listens on a Unix socket in a directory only your user can enter, and the panel reaches it through DSH's own `/api` channel (`/api/browse-anything/{live,input,activity}`), which applies DSH's Host/Origin checks and browser authentication and admits only the owner. Without the GUI's login cookie these routes answer 401.
+- **Sessions**: each DSH session has its own tabs (see above), and the panel shows only its session's. A subagent's tabs belong to the subagent's session.
+- **Limits**: IME composition (e.g. Chinese or Japanese input methods) is not passed through; paste the text instead. Native `<select>` popups are drawn by Chrome outside the page and may not appear in the screencast; use the keyboard (arrow keys) on a focused select.
+
+Set `liveView: false` to turn all of this off (no socket, no routes, nothing told to the model), or `autoOpen: false` to keep the panel from opening by itself.
 
 ### Replacing Playwright MCP
 
@@ -112,10 +128,14 @@ The plugin's config can be overridden in `~/.dsh/profiles/<profile>/cordis.patch
     outputDir: ""                # screenshots, downloads, large output; default: <tmp>/browse-anything
     console: auto                # auto | stealth | full
     viewport: 1280x720
-    tabIdleMinutes: 60           # close tabs unused this long; 0 keeps them
+    tabIdleMinutes: 30           # close tabs unused this long; 0 keeps them
+    tabFreezeMinutes: 2          # freeze unwatched idle tabs (0% CPU); 0 disables
+    browserIdleMinutes: 5        # stop Chrome after this long with no open tabs (cookies kept); 0 disables
     toolCallTimeoutMs: 120000
     syncTimeoutMs: 600000        # first `uv sync` downloads the Python dependencies
     failOnStartupError: true
+    liveView: true               # the Agent browser panel in the Web GUI (see above)
+    autoOpen: true               # open the panel when a session starts browsing
 ```
 
 If uv or the server can't start, DSH still boots. The plugin shows as not activated, with the error in the startup warnings.
@@ -140,5 +160,6 @@ Any MCP client can run the server directly. In DSH, append this to `cordis.patch
 
 ```sh
 uv run pytest                                          # offline
-BROWSE_ANYTHING_LIVE=1 uv run pytest tests/test_live.py  # MCP over stdio against a real Chrome, and Cloudflare
+BROWSE_ANYTHING_LIVE=1 uv run pytest tests/test_live.py  # MCP over stdio against a real Chrome, the live view, and Cloudflare
+node --test tests/relay.test.mjs                       # the DSH plugin's live-view relay
 ```

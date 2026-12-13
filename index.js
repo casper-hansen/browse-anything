@@ -6,12 +6,13 @@
 // because its `!!js` expressions do not know where the bundle is installed.
 
 import { execFile } from 'node:child_process'
-import { accessSync, constants, realpathSync } from 'node:fs'
+import { accessSync, constants, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+import { ACTIVITY_PATH, ActivityFeed, INPUT_PATH, LIVE_PATH, inputResponse, isBrowserTool, liveResponse } from './live-relay.js'
 import { sessionScopedTools } from './session-scope.js'
 
 /**
@@ -51,14 +52,22 @@ export const Config = z.object({
     .description('Console capture. `full` records console.log calls but uses Runtime.enable, which bot walls can detect; `stealth` records only page errors and browser messages; `auto` is full on local and private hosts, stealth elsewhere.'),
   viewport: z.string().pattern(/^\d+x\d+$/).default('1280x720')
     .description('Viewport size of new tabs, WIDTHxHEIGHT.'),
-  tabIdleMinutes: z.number().min(0).default(60)
-    .description('Close tabs no tool has used for this many minutes. All sessions share the browser, so this keeps a new task from starting among an old one\'s tabs. 0 keeps tabs open.'),
+  tabIdleMinutes: z.number().min(0).default(30)
+    .description('Close tabs no tool or user has used for this many minutes. 0 keeps tabs open.'),
+  tabFreezeMinutes: z.number().min(0).default(2)
+    .description('Minimize and freeze unwatched tabs unused for this many minutes so they burn 0% CPU until touched again. 0 disables.'),
+  browserIdleMinutes: z.number().min(0).default(5)
+    .description('Gracefully stop Chrome (keeping its profile and cookies on disk) after this many minutes with no open tabs. 0 keeps Chrome running.'),
   toolCallTimeoutMs: z.number().min(1).default(120_000)
     .description('Timeout per tool call. Passing Cloudflare and rendering a page can take most of a minute.'),
   syncTimeoutMs: z.number().min(1).default(600_000)
     .description('Timeout for installing the Python dependencies with uv sync; the first install downloads them.'),
   failOnStartupError: z.boolean().default(true)
     .description('Fail plugin activation when the server cannot start, instead of only logging it.'),
+  liveView: z.boolean().default(true)
+    .description('Show the browser live in the Web GUI\'s right sidebar ("Agent browser"), where the user can also click and type, for example to sign in. The model is told it can hand such steps to the user.'),
+  autoOpen: z.boolean().default(true)
+    .description('Open the Agent browser panel when a session starts using the browser. It opens once per session and page load; a closed panel stays closed.'),
 })
 
 export async function apply(ctx, config) {
@@ -70,13 +79,36 @@ export async function apply(ctx, config) {
   // 60-second connection timeout. `--inexact` keeps dev packages a checkout already has.
   await run(uv, ['sync', '--frozen', '--no-dev', '--inexact', '--project', PROJECT], config.syncTimeoutMs, abort.signal)
 
+  // The live view: the server listens on a socket in a directory only this user can enter (mkdtemp makes it 0700),
+  // and the Web GUI reaches it through DSH's authenticated API (see live-relay.js).
+  let liveSocket = ''
+  let activity
+  if (config.liveView) {
+    const liveDir = mkdtempSync(join(tmpdir(), 'browse-anything-live-'))
+    liveSocket = join(liveDir, 'live.sock')
+    ctx.effect(() => () => rmSync(liveDir, { recursive: true, force: true }))
+    activity = new ActivityFeed({ autoOpen: config.autoOpen })
+    ctx.effect(() => () => activity.close())
+    // Only a Web composition has Connection; elsewhere (headless, ACP) there is no GUI to show the browser in.
+    ctx.inject(['connection'], (inner) => {
+      const routes = [
+        { path: LIVE_PATH, methods: ['GET'], fetch: request => Promise.resolve(liveResponse(liveSocket, request)) },
+        { path: INPUT_PATH, methods: ['POST'], fetch: request => inputResponse(liveSocket, request) },
+        { path: ACTIVITY_PATH, methods: ['GET'], fetch: request => Promise.resolve(activity.response(request)) },
+      ]
+      const disposers = routes.map(route => inner.connection.fetch.register({ ...route, requestBody: 'buffered' }))
+      inner.effect(() => () => Promise.all(disposers.map(dispose => dispose())))
+    })
+  }
+  const onCall = activity && ((session, tool) => isBrowserTool(tool) && activity.publish(session, tool))
+
   // DSH's MCP client, with a tool registry that adds the calling session to each call (see session-scope.js).
   const sessionScopedClient = {
     name: mcpClient.name,
     inject: mcpClient.inject,
     Config: mcpClient.Config,
     async apply(inner, options) {
-      return mcpClient.apply(inner.extend({ tools: sessionScopedTools(inner.tools) }), options)
+      return mcpClient.apply(inner.extend({ tools: sessionScopedTools(inner.tools, onCall) }), options)
     },
   }
   await ctx.plugin(sessionScopedClient, {
@@ -92,6 +124,9 @@ export async function apply(ctx, config) {
       BROWSE_ANYTHING_CONSOLE: config.console,
       BROWSE_ANYTHING_VIEWPORT: config.viewport,
       BROWSE_ANYTHING_TAB_IDLE_MINUTES: String(config.tabIdleMinutes),
+      BROWSE_ANYTHING_TAB_FREEZE_MINUTES: String(config.tabFreezeMinutes),
+      BROWSE_ANYTHING_BROWSER_IDLE_MINUTES: String(config.browserIdleMinutes),
+      ...(liveSocket ? { BROWSE_ANYTHING_LIVE_SOCKET: liveSocket } : {}),
     },
     toolCallTimeoutMs: config.toolCallTimeoutMs,
     failOnStartupError: config.failOnStartupError,

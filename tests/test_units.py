@@ -428,3 +428,179 @@ def test_excerpt_uses_the_main_landmark_with_the_content(tmp_path):
     # A main with next to nothing in it, on a big page: show the page's start instead.
     text = asyncio.run(excerpt([Item("main", ref="e1", children=[Item("heading", "Hi", "e3")])] + results))
     assert "shows its start" in text and 'link "Result 0"' in text
+
+
+def test_live_input_translation():
+    from browse_anything.live import key_params, mouse_params
+
+    down = mouse_params({"type": "down", "x": 10, "y": 20.5, "button": "left", "buttons": 1, "clickCount": 2, "modifiers": 8})
+    assert down == {"type": "mousePressed", "x": 10.0, "y": 20.5, "button": "left", "buttons": 1, "clickCount": 2, "modifiers": 8}
+    assert mouse_params({"type": "move", "x": 1, "y": 2})["clickCount"] == 0
+    assert mouse_params({"type": "up", "x": 1, "y": 2, "button": "bogus"})["button"] == "none"
+    with pytest.raises(ValueError):
+        mouse_params({"type": "drag", "x": 1, "y": 2})
+
+    typed = key_params({"type": "down", "key": "a", "code": "KeyA", "keyCode": 65, "text": "a"}, platform="linux")
+    assert typed["type"] == "keyDown" and typed["text"] == "a" and typed["windowsVirtualKeyCode"] == 65
+    assert key_params({"type": "down", "key": "Enter", "text": "\r"}, platform="linux")["windowsVirtualKeyCode"] == 13
+    assert key_params({"type": "down", "key": "Backspace"}, platform="linux")["type"] == "rawKeyDown"
+    assert "text" not in key_params({"type": "up", "key": "a", "text": "a"}, platform="linux")
+    # A Mac user's Cmd+A selects all in a Chrome on Linux (Ctrl+A); on a Mac it is a Meta editing command.
+    assert key_params({"type": "down", "key": "a", "modifiers": 4}, platform="linux")["modifiers"] == 2
+    mac = key_params({"type": "down", "key": "a", "modifiers": 4}, platform="darwin")
+    assert mac["modifiers"] == 4 and mac["commands"] == ["selectAll"]
+
+
+def test_idle_tabs_are_frozen_and_woken():
+    import asyncio
+    import time
+    from browse_anything.session import Config, Session, Tab
+
+    class FakeCDP:
+        alive = True
+
+        def __init__(self):
+            self.calls = []
+
+        async def send(self, method, session=None, timeout=30, extra=None, **params):
+            self.calls.append((method, session, params))
+            if method == "Browser.getWindowForTarget":
+                return {"windowId": 7}
+            return {}
+
+    async def run():
+        session = Session(Config(tab_freeze_minutes=1))
+        session.cdp = FakeCDP()
+        idle = Tab(session, "t1", "s1", None, None, hidden=False)
+        watched = Tab(session, "t2", "s2", None, None, hidden=False)
+        fresh = Tab(session, "t3", "s3", None, None, hidden=False)
+        idle.used = watched.used = time.monotonic() - 120
+        watched.watched = 1
+        session.all_tabs = [idle, watched, fresh]
+
+        assert await session.freeze_idle() == [idle]
+        assert idle.frozen and not watched.frozen and not fresh.frozen
+        assert ("Browser.setWindowBounds", None, {"windowId": 7, "bounds": {"windowState": "minimized"}}) in session.cdp.calls
+        assert ("Page.setWebLifecycleState", "s1", {"state": "frozen"}) in session.cdp.calls
+
+        # Calling freeze_idle again is a no-op for already-frozen tabs.
+        assert await session.freeze_idle() == []
+
+        # Waking restores active lifecycle and normal window bounds.
+        session.cdp.calls.clear()
+        await idle.wake()
+        assert not idle.frozen
+        assert ("Page.setWebLifecycleState", "s1", {"state": "active"}) in session.cdp.calls
+        assert ("Browser.setWindowBounds", None, {"windowId": 7, "bounds": {"windowState": "normal"}}) in session.cdp.calls
+
+    asyncio.run(run())
+
+
+def test_browser_stops_when_idle_and_preserves_profile(tmp_path):
+    import asyncio
+    import time
+    from browse_anything.session import Config, Session
+
+    class FakeCDP:
+        def __init__(self):
+            self.alive = True
+            self.closed_grace = None
+
+        async def aclose(self, grace=5):
+            self.closed_grace = grace
+            self.alive = False
+
+    async def run():
+        profile = tmp_path / "prof"
+        (profile / "Default" / "Cache").mkdir(parents=True)
+        (profile / "Default" / "Cache" / "blob").write_bytes(b"x" * 100)
+        (profile / "Default" / "Cookies").write_bytes(b"cookie-db")
+
+        session = Session(Config(browser_idle_minutes=1))
+        session.profile = str(profile)
+        session.temporary = True
+        cdp = session.cdp = FakeCDP()
+
+        # Recent activity: does not stop.
+        session.last_activity = time.monotonic()
+        assert not await session.stop_if_idle() and cdp.alive
+
+        # Idle, but a tab is still open: does not stop.
+        session.last_activity = time.monotonic() - 120
+        session.all_tabs = [object()]
+        assert not await session.stop_if_idle() and cdp.alive
+
+        # No tabs and idle past browser_idle_minutes: stops gracefully, drops caches, keeps Cookies.
+        session.all_tabs = []
+        assert await session.stop_if_idle()
+        assert session.cdp is None and not cdp.alive and cdp.closed_grace == 5
+        assert not (profile / "Default" / "Cache").exists()
+        assert (profile / "Default" / "Cookies").read_bytes() == b"cookie-db"
+
+    asyncio.run(run())
+
+
+def test_orphaned_targets_swept_and_list_does_not_launch_chrome():
+    import asyncio
+    import time
+    from browse_anything.browser import Browser
+    from browse_anything.session import Config, Session, Tab
+    from browse_anything.tools import Tools
+
+    async def run():
+        # Listing tabs when Chrome is stopped must not launch Chrome.
+        session = Session(Config())
+        tools = Tools(session, Browser(session))
+        content, error = await tools.call("browser_tabs", {"action": "list"})
+        assert not error and "No open tabs" in content[0].text and session.cdp is None
+
+        # Untracked/orphaned hidden targets older than 5 minutes are closed by expire_idle.
+        closed = []
+        session.cdp = type("CDP", (), {"alive": True})()
+
+        async def close_tab(tab):
+            closed.append(tab)
+            session.targets.pop(tab.target, None)
+
+        session.close_tab = close_tab
+        orphan = Tab(session, "h1", "hs1", None, None, hidden=True)
+        orphan.created = time.monotonic() - 400
+        active_hidden = Tab(session, "h2", "hs2", None, None, hidden=True)
+        active_hidden.created = time.monotonic() - 400
+        session.targets = {"h1": orphan, "h2": active_hidden}
+        async with active_hidden.lock:
+            await session.expire_idle()
+        assert closed == [orphan] and "h2" in session.targets
+
+    asyncio.run(run())
+
+
+def test_screencast_ack_is_rate_limited():
+    import asyncio
+    from browse_anything.live import Cast
+
+    class FakeCDP:
+        alive = True
+
+        def __init__(self):
+            self.acks = []
+
+        def post(self, method, session=None, **params):
+            self.acks.append((method, session, params))
+            f = asyncio.get_running_loop().create_future()
+            f.set_result({})
+            return f
+
+    async def run():
+        cdp = FakeCDP()
+        tab = type("Tab", (), {"id": "s1", "closed": False, "cdp": cdp})()
+        cast = Cast(tab)
+        # First frame acks immediately; immediate second frame is delayed rather than acked synchronously.
+        cast.on_event("Page.screencastFrame", {"sessionId": 1, "data": "a", "metadata": {}}, "s1")
+        cast.on_event("Page.screencastFrame", {"sessionId": 2, "data": "b", "metadata": {}}, "s1")
+        assert [p["sessionId"] for _, _, p in cdp.acks] == [1]
+        assert cast.ack_handle is not None
+        await asyncio.sleep(0.12)
+        assert [p["sessionId"] for _, _, p in cdp.acks] == [1, 2]
+
+    asyncio.run(run())

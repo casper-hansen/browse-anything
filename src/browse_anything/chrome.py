@@ -33,6 +33,11 @@ CHROME_FLAGS = [
     "--disable-blink-features=AutomationControlled",
     "--headless=new",
     "--mute-audio",
+    # Keep throwaway/long-lived profiles from filling /tmp with component downloads (CRLSets, Safe Browsing, caches).
+    "--disable-component-update",
+    "--disable-background-networking",
+    "--disk-cache-size=52428800",
+    "--media-cache-size=16777216",
 ]
 
 PLATFORMS = {"darwin": "Macintosh; Intel Mac OS X 10_15_7", "linux": "X11; Linux x86_64"}

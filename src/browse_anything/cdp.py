@@ -1,6 +1,7 @@
 """The Chrome DevTools Protocol over Chrome's debugging pipe (`--remote-debugging-pipe`)."""
 
 import asyncio
+import contextlib
 import fcntl
 import itertools
 import json
@@ -129,6 +130,16 @@ class CDP:
             for future in self.pending.values():
                 if not future.done():
                     future.set_exception(ConnectionError("Chrome exited"))
+
+    async def aclose(self, grace: float = 5):
+        """Stop Chrome without blocking the event loop, giving it `grace` seconds to flush its profile."""
+        if grace and self.alive:
+            with contextlib.suppress(ProtocolError, ConnectionError, TimeoutError):
+                await self.send("Browser.close", timeout=min(grace, 5))
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline and self.process and self.process.returncode is None and not exited(self.process.pid):
+                await asyncio.sleep(0.05)
+        self.kill(grace=0)
 
     def kill(self, grace: float = 0):
         """Stop Chrome. With `grace`, first ask it to close, so it saves its profile (cookies are written lazily)."""

@@ -214,9 +214,12 @@ class Config:
     console: Literal["auto", "stealth", "full"] = "auto"
     width: int = 1280
     height: int = 720
-    # Tabs unused for this many minutes are closed. One server serves every agent session, which MCP does not tell
-    # apart, so this keeps a new task from starting among another's leftover tabs. 0 keeps tabs open.
-    tab_idle_minutes: float = 60
+    # Tabs unused for this many minutes are closed. 0 keeps tabs open.
+    tab_idle_minutes: float = 30
+    # Unwatched tabs unused for this many minutes are minimized and frozen (0% CPU) until touched again. 0 disables.
+    tab_freeze_minutes: float = 2
+    # Stop Chrome cleanly (preserving its profile/cookies on disk) after this many minutes with no open tabs. 0 disables.
+    browser_idle_minutes: float = 5
 
 
 @dataclass
@@ -305,9 +308,12 @@ class Tab:
         self.context, self.opener, self.hidden = context, opener, hidden
         self.caller = ""  # The caller whose tab this is (see CALLER).
         self.lock = asyncio.Lock()
+        self.lifecycle_lock = asyncio.Lock()
         self.ready = asyncio.Event()
         self.closed = False
-        self.used = time.monotonic()  # When a tool last acted on this tab.
+        self.frozen = False
+        self.watched = 0  # Active live-view watchers on this tab; watched tabs are not frozen.
+        self.created = self.used = time.monotonic()  # When created / last acted on by a tool or user.
         self.last_quads: list[list[float]] = []  # The viewport quads of the element box() measured last.
         self.url = "about:blank"
         self.status: int | None = None
@@ -1303,6 +1309,36 @@ class Tab:
             return next(iter(sections.values())), binary
         return title + "\n\n" + "\n\n".join(f"#### {k}\n{v}" for k, v in sections.items()), binary
 
+    async def freeze(self) -> bool:
+        """Minimize and freeze an idle, unwatched tab so its scripts, timers and compositor use 0% CPU."""
+        if self.frozen or self.closed or self.hidden or self.lock.locked() or self.watched > 0 or self.dialog or self.chooser:
+            return False
+        async with self.lifecycle_lock:
+            if self.frozen or self.closed or self.hidden or self.lock.locked() or self.watched > 0 or self.dialog or self.chooser:
+                return False
+            try:
+                window = (await self.cdp.send("Browser.getWindowForTarget", targetId=self.target, timeout=5))["windowId"]
+                await self.cdp.send("Browser.setWindowBounds", timeout=5, windowId=window, bounds={"windowState": "minimized"})
+                await self.send("Page.setWebLifecycleState", timeout=5, state="frozen")
+            except (ProtocolError, ConnectionError, TimeoutError, KeyError):
+                return False
+            self.frozen = True
+            return True
+
+    async def wake(self):
+        """Restore a frozen tab to active/visible before acting on it or streaming it."""
+        if not self.frozen or self.closed:
+            return
+        async with self.lifecycle_lock:
+            if not self.frozen or self.closed:
+                return
+            self.frozen = False
+            with contextlib.suppress(ProtocolError, ConnectionError, TimeoutError):
+                await self.send("Page.setWebLifecycleState", timeout=5, state="active")
+            with contextlib.suppress(ProtocolError, ConnectionError, TimeoutError, KeyError):
+                window = (await self.cdp.send("Browser.getWindowForTarget", targetId=self.target, timeout=5))["windowId"]
+                await self.cdp.send("Browser.setWindowBounds", timeout=5, windowId=window, bounds={"windowState": "normal"})
+
 
 class Session:
     """Chrome, started on first use, with the tabs the model works in."""
@@ -1314,6 +1350,7 @@ class Session:
         self.all_tabs: list[Tab] = []  # Every caller's tabs, in order.
         self.currents: dict[str, Tab] = {}  # Caller -> its current tab.
         self.last_caller = ""  # The caller of the latest tool call, for events no tab claims.
+        self.last_activity = time.monotonic()  # When a tool or user last used the browser.
         self.targets: dict[str, Tab] = {}
         self.owners: dict[str, Tab] = {}  # Any session (page or iframe) -> its tab.
         self.attached: dict[str, asyncio.Event] = {}
@@ -1325,6 +1362,12 @@ class Session:
         self.temporary = True
         self.lock_file = None
         self.output_dir = os.path.abspath(os.path.expanduser(self.config.output_dir or os.path.join(tempfile.gettempdir(), "browse-anything")))
+
+    def touch(self, tab: "Tab | None" = None):
+        now = time.monotonic()
+        self.last_activity = now
+        if tab and not tab.closed:
+            tab.used = now
 
     # The calling session's view.
 
@@ -1351,6 +1394,7 @@ class Session:
 
     async def ensure(self) -> CDP:
         async with self.start_lock:
+            self.last_activity = time.monotonic()
             if self.cdp and self.cdp.alive:
                 return self.cdp
             self.reset()
@@ -1362,22 +1406,21 @@ class Session:
             return self.cdp
 
     def prepare_profile(self):
-        if self.profile:
-            return
-        if self.config.profile:
-            self.profile, self.temporary = os.path.abspath(os.path.expanduser(self.config.profile)), False
-            os.makedirs(self.profile, exist_ok=True)
-            self.lock_file = open(os.path.join(self.profile, ".browse-anything.lock"), "w")
-            try:
-                fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                self.lock_file.close()
-                self.lock_file, self.profile = None, ""
-                raise ToolError(f"The Chrome profile {self.config.profile} is in use by another browse-anything server") from None
-        else:
-            self.profile = tempfile.mkdtemp(prefix="browse-anything-")
+        if not self.profile:
+            if self.config.profile:
+                self.profile, self.temporary = os.path.abspath(os.path.expanduser(self.config.profile)), False
+                os.makedirs(self.profile, exist_ok=True)
+                self.lock_file = open(os.path.join(self.profile, ".browse-anything.lock"), "w")
+                try:
+                    fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    self.lock_file.close()
+                    self.lock_file, self.profile = None, ""
+                    raise ToolError(f"The Chrome profile {self.config.profile} is in use by another browse-anything server") from None
+            else:
+                self.profile = tempfile.mkdtemp(prefix="browse-anything-")
         # Chrome's lock is keyed to a pid in the sandbox's pid namespace, so a stale one can look alive; our own
-        # lock above already guarantees no other Chrome uses this profile.
+        # lock above already guarantees no other Chrome uses this profile. Clean them on every launch/restart.
         for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(os.path.join(self.profile, name))
@@ -1433,7 +1476,8 @@ class Session:
                         reporter.events.append(f"New tab {self.tabs_of(tab.caller).index(tab)} opened by the page "
                                                "(select it with browser_tabs)")
                 tab.ready.set()
-                self.attached.setdefault(tab.target, asyncio.Event()).set()
+                if tab.target in self.attached or self.creating:
+                    self.attached.setdefault(tab.target, asyncio.Event()).set()
             elif parent and info["type"] == "iframe" and (tab := self.owners.get(parent)):
                 tab.frames[info["targetId"]] = session
                 tab.parents[session] = (parent, info["targetId"])
@@ -1453,6 +1497,7 @@ class Session:
         if session == tab.id:
             tab.closed = True
             self.targets.pop(tab.target, None)
+            self.attached.pop(tab.target, None)
             for child in tab.parents:
                 self.owners.pop(child, None)
             if tab in self.all_tabs:
@@ -1481,13 +1526,21 @@ class Session:
             params["browserContextId"] = self.contexts[context]
         if hidden:
             params |= {"width": 1280, "height": 900}
+        target = None
         self.creating += 1
         try:
             target = (await cdp.send("Target.createTarget", **params))["targetId"]
             event = self.attached.setdefault(target, asyncio.Event())
             await asyncio.wait_for(event.wait(), 15)
+        except BaseException:
+            if target and cdp.alive:
+                with contextlib.suppress(ConnectionError):
+                    cdp.post("Target.closeTarget", targetId=target).add_done_callback(lambda f: f.cancelled() or f.exception())
+            raise
         finally:
             self.creating -= 1
+            if target:
+                self.attached.pop(target, None)
         tab = self.targets[target]
         tab.hidden = hidden
         if hidden:
@@ -1501,16 +1554,19 @@ class Session:
             self.all_tabs.append(tab)
             if select:
                 await self.select(tab)
+        self.touch(tab)
         return tab
 
     async def select(self, tab: Tab):
         self.current = tab
+        await tab.wake()
         with contextlib.suppress(ProtocolError):
             await tab.send("Page.bringToFront")
 
     async def tab(self) -> Tab:
         """The current tab, opening one if there is none."""
         if self.cdp and self.cdp.alive and self.current and not self.current.closed:
+            await self.current.wake()
             return self.current
         if self.cdp and self.cdp.alive and self.tabs:
             await self.select(self.tabs[-1])
@@ -1522,23 +1578,82 @@ class Session:
             await self.cdp.send("Target.closeTarget", targetId=tab.target)
         self.detach(tab.id, None)
 
+    def close_tab_soon(self, tab: Tab):
+        """Queue Target.closeTarget synchronously; safe inside `finally:` even when a task is cancelled."""
+        if self.cdp and self.cdp.alive:
+            with contextlib.suppress(ConnectionError):
+                self.cdp.post("Target.closeTarget", targetId=tab.target).add_done_callback(lambda f: f.cancelled() or f.exception())
+        self.detach(tab.id, None)
+
     async def expire_idle(self) -> list["Tab"]:
         """Close the tabs, of any caller, no tool has used for `tab_idle_minutes`; returns them."""
-        limit = self.config.tab_idle_minutes * 60
-        if not limit or not self.cdp or not self.cdp.alive:
+        if not self.cdp or not self.cdp.alive:
             return []
-        stale = [tab for tab in self.all_tabs if time.monotonic() - tab.used > limit and not tab.lock.locked()]
-        for tab in stale:
+        now = time.monotonic()
+        stale: list[Tab] = []
+        limit = self.config.tab_idle_minutes * 60
+        if limit:
+            stale = [tab for tab in self.all_tabs if now - tab.used > limit and not tab.lock.locked()]
+            for tab in stale:
+                await self.close_tab(tab)
+        # Sweep any orphaned/leaked targets not in all_tabs (e.g. a stuck hidden render tab) older than 5 minutes.
+        tracked = set(self.all_tabs)
+        orphan_limit = min(300.0, limit) if limit else 300.0
+        orphans = [tab for tab in list(self.targets.values())
+                   if tab not in tracked and not tab.lock.locked() and now - tab.created > orphan_limit]
+        for tab in orphans:
             await self.close_tab(tab)
-        if not self.all_tabs:
+        # Keep finished download metadata bounded over long uptimes.
+        if len(self.downloads) > 100:
+            finished = [guid for guid, d in self.downloads.items() if d.get("state") != "inProgress"]
+            for guid in finished[:-100]:
+                self.downloads.pop(guid, None)
+        if not self.all_tabs and self.contexts:
             for context in list(self.contexts.values()):
                 with contextlib.suppress(ProtocolError, ConnectionError):
                     await self.cdp.send("Target.disposeBrowserContext", browserContextId=context)
             self.contexts = {}
         return stale
 
+    async def freeze_idle(self) -> list["Tab"]:
+        """Minimize and freeze unwatched tabs unused for `tab_freeze_minutes` so they burn 0% CPU."""
+        limit = self.config.tab_freeze_minutes * 60
+        if not limit or not self.cdp or not self.cdp.alive:
+            return []
+        now = time.monotonic()
+        frozen: list[Tab] = []
+        for tab in list(self.all_tabs):
+            if now - tab.used > limit and await tab.freeze():
+                frozen.append(tab)
+        return frozen
+
+    async def stop_if_idle(self) -> bool:
+        """Gracefully stop Chrome once no tabs remain and the browser has been idle for `browser_idle_minutes`.
+
+        The profile directory stays on disk so cookies, logins and Cloudflare clearances survive to the next launch.
+        """
+        limit = self.config.browser_idle_minutes * 60
+        if not limit or not self.cdp or not self.cdp.alive:
+            return False
+        if self.all_tabs or self.targets or self.creating or time.monotonic() - self.last_activity < limit:
+            return False
+        async with self.start_lock:
+            if not self.cdp or not self.cdp.alive:
+                return False
+            if self.all_tabs or self.targets or self.creating or time.monotonic() - self.last_activity < limit:
+                return False
+            cdp, self.cdp = self.cdp, None
+            self.reset()
+            await cdp.aclose(grace=5)
+            # Reclaim tmpfs cache space from a throwaway profile while preserving cookies/storage.
+            if self.temporary and self.profile:
+                for sub in ("Default/Cache", "Default/Code Cache", "CertificateRevocation", "Safe Browsing", "component_crx_cache"):
+                    shutil.rmtree(os.path.join(self.profile, sub), ignore_errors=True)
+            return True
+
     async def close_all(self):
         """Close the caller's tabs; other callers' tabs stay open."""
+        self.touch()
         for tab in list(self.tabs):
             await self.close_tab(tab)
         if self.all_tabs:
@@ -1608,17 +1723,18 @@ class Session:
         """Load `url` in a hidden tab, past any challenge; return its URL, status, HTML, cookies and user agent."""
         tab = await self.new_tab(hidden=True)
         try:
-            await tab.navigate(url)
-            await tab.scroll_through()
-            html = await tab.html()
-            host = urlsplit(tab.url).hostname or ""
-            cookies = [c for c in (await self.cdp.send("Storage.getCookies"))["cookies"]
-                       if f".{host}".endswith("." + c["domain"].lstrip("."))]
-            agent = (await self.cdp.send("Browser.getVersion"))["userAgent"]
-            return tab.url, tab.status or 200, html, cookies, agent
+            async with tab.lock:
+                await tab.navigate(url)
+                await tab.scroll_through()
+                html = await tab.html()
+                host = urlsplit(tab.url).hostname or ""
+                cookies = [c for c in (await self.cdp.send("Storage.getCookies"))["cookies"]
+                           if f".{host}".endswith("." + c["domain"].lstrip("."))]
+                agent = (await self.cdp.send("Browser.getVersion"))["userAgent"]
+                return tab.url, tab.status or 200, html, cookies, agent
         finally:
-            with contextlib.suppress(ProtocolError, ConnectionError):
-                await self.cdp.send("Target.closeTarget", targetId=tab.target)
+            self.close_tab_soon(tab)
+            self.touch()
 
     def close(self):
         if self.cdp:

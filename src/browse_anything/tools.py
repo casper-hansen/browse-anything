@@ -113,6 +113,17 @@ class Tools:
     def definitions(self) -> list[Tool]:
         return [spec[0] for spec in self.specs.values()]
 
+    def record_expired(self, expired_tabs: list[Tab]):
+        if not expired_tabs:
+            return
+        for owner in {t.caller for t in expired_tabs}:  # Told to the callers whose tabs they were.
+            expired = sum(t.caller == owner for t in expired_tabs)
+            self.notes.setdefault(owner, []).append(
+                f"Closed {expired} tab{'s' if expired > 1 else ''} no one had used for over "
+                f"{self.session.config.tab_idle_minutes:g} minutes")
+        while len(self.notes) > 100:
+            self.notes.pop(next(iter(self.notes)))
+
     async def call(self, name: str, args: dict) -> tuple[list, bool]:
         if name not in self.specs:
             return [TextContent(type="text", text=f"### Error\nUnknown tool {name}")], True
@@ -128,19 +139,14 @@ class Tools:
                                                   f"{', '.join(missing)}")], True
         try:
             if name != "browse":
-                expired_tabs = await self.session.expire_idle()
-                for owner in {t.caller for t in expired_tabs}:  # Told to the callers whose tabs they were.
-                    expired = sum(t.caller == owner for t in expired_tabs)
-                    self.notes.setdefault(owner, []).append(
-                        f"Closed {expired} tab{'s' if expired > 1 else ''} no one had used for over "
-                        f"{self.session.config.tab_idle_minutes:g} minutes")
+                self.record_expired(await self.session.expire_idle())
             if name != "browse" and not modal_ok and self.session.current and self.session.cdp and self.session.cdp.alive:
                 tab = self.session.current
                 if tab.dialog or tab.chooser:
                     raise ToolError(f'Tool "{name}" does not handle the modal state.')
             response = await handler(args or {})
-            if response.tab and not response.tab.closed:
-                response.tab.used = time.monotonic()
+            if name != "browse":
+                self.session.touch(response.tab)
             return await self.render(response), False
         except ToolError as error:
             text = f"### Error\n{error}"
@@ -532,8 +538,8 @@ class Tools:
         action = args.get("action")
         session = self.session
         if action == "list":
-            await session.ensure()
-            return Response(session.current, tabs=True, page=False)
+            # Do not launch Chrome just to report that there are no open tabs.
+            return Response(session.current if session.cdp and session.cdp.alive else None, tabs=True, page=False)
         if action == "new":
             tab = await session.new_tab(context=args.get("isolatedContext") if args.get("isolatedContext") not in (None, "", "default") else None)
             if url := args.get("url"):
